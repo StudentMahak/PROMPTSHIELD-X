@@ -16,14 +16,16 @@ Large Language Model (LLM) applications are exposed to prompt injection, jailbre
 - **Security Policy Manager** — Authoritative server-side **Basic**, **Balanced**, **Strict**, and **Custom** threshold modes plus automatic critical-secret blocking applied to both prompt and output scans.
 - **Red Team Benchmark Lab** — 30 harmless, predefined synthetic test cases across 5 categories executed live against the real engine, reporting TP/TN/FP/FN, Detection Rate (Recall), Precision, Accuracy, False Positive Rate, and Exact Tier Match.
 - **Privacy-Safe Audit Logs & JSON Report Export** — Searchable, filterable, redacted scan history with clear-history support and strictly scoped, double-sanitized benchmark JSON export (`GET /api/reports/export`).
-- **System Health Monitor & API Rate Limiting** — Live checks for Express backend, rule engine self-test, local storage writability/size, LLM provider configuration, and sliding-window API rate limits (`120 req/min` general API, `20 req/min` LLM gateway).
+- **System Health Monitor & API Rate Limiting** — Live checks for Express backend, rule engine self-test, local storage writability/size, LLM provider configuration, authentication/session subsystem, and sliding-window API rate limits (`120 req/min` general API, `20 req/min` auth and LLM gateway).
+- **User Authentication & Per-User Data Isolation** — Full Login (`/login`), Sign Up (`/signup`), and Forgot Password (`/forgot-password`) flows powered by salted `scrypt` password hashing, HTTP-only session cookies (`psx_session`), Remember me (30-day vs 24-hour sessions), route guards, and strict per-user workspace isolation across scan history, reports, benchmarks, custom rules, and security policies.
 
 ## 3. Technology Stack
 
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Lucide icons, pure inline SVG charts
 - **Backend**: Node.js, Express, TypeScript (`tsx`)
+- **Authentication**: Built-in Node.js `crypto.scrypt` password hashing + SHA-256 hashed opaque session tokens stored in `data/promptshield-auth.json` (zero extra dependencies)
 - **LLM SDK**: `@google/genai` (server-side only) + native `fetch` for OpenAI-compatible providers
-- **Storage**: Lightweight atomic local JSON persistence (`data/promptshield-store.json`, gitignored, redacted content only)
+- **Storage**: Lightweight atomic local JSON persistence (`data/promptshield-store.json` and `data/promptshield-auth.json`, gitignored, redacted content only)
 
 ## 4. Architecture & Security Workflow
 
@@ -96,7 +98,15 @@ npm run build
 NODE_ENV=production npm start
 ```
 
-> **Note on Embedded Preview Cookies**: PromptShield X does not set, read, or require browser cookies or user authentication. If an embedded cloud preview shows *"It looks like your browser is blocking a required security cookie"*, that originates from your browser's third-party cookie policy for the preview proxy (common in incognito mode, Brave, or Safari). Running locally at `http://localhost:3000` works independently without preview cookies.
+### Authentication & User Isolation
+
+- **Endpoints**: `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, and `POST /api/auth/forgot-password` (public). All other `/api/*` routes except `GET /api/health` require a valid session cookie (`401 Unauthorized` otherwise).
+- **Password Security**: Passwords are validated (8–128 characters, at least one letter and one number) and hashed with `crypto.scrypt` using a unique 16-byte random salt per user and verified with `crypto.timingSafeEqual`. Plaintext passwords are never logged or stored.
+- **Sessions & Cookies**: Signing in issues a random opaque token whose SHA-256 hash is stored in `data/promptshield-auth.json`. The browser receives an `HttpOnly` cookie (`psx_session`) lasting 24 hours by default or 30 days when **Remember me** is checked. Over HTTPS (such as embedded cloud previews), cookies are marked `Secure; SameSite=None; Partitioned`; over plain HTTP localhost, `SameSite=Lax` is used.
+- **Cross-Site Request Protection**: Mutating requests require the `X-Requested-With` header or a matching `Origin` / `Host` header.
+- **Per-User Workspaces**: Every registered user gets an isolated workspace inside `data/promptshield-store.json` (`userWorkspaces[userId]`). Scan history, dashboard metrics, reports, JSON exports, benchmarks, custom privacy/output rules, and security policy settings are never shared across accounts. Any legacy root-level data in `data/promptshield-store.json` is preserved untouched.
+- **Password Recovery Note**: `POST /api/auth/forgot-password` intentionally returns `HTTP 501` with an honest notice because no SMTP/email service is configured out of the box. Connect an email provider on the server before enabling automated password reset emails.
+- **Embedded Preview Cookies**: If your browser blocks third-party cookies in an embedded cloud preview (common in incognito mode or strict tracking protection), allow cookies for the preview frame or open the app directly in its own tab.
 
 ## 8. Testing & Benchmark Instructions
 

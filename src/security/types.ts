@@ -354,3 +354,10 @@ export interface RuleCatalogEntry {
   weight: number;
   explanation: string;
 }
+
+export interface AuthUser {
+  id: string;
+  fullName: string;
+  email: string;
+  createdAt: string;
+}

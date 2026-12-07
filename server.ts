@@ -3,6 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import {
+  authenticateUser,
+  clearSessionCookie,
+  createSession,
+  destroySession,
+  getAuthStats,
+  getSessionUser,
+  isValidCsrfOrigin,
+  readSessionToken,
+  registerUser,
+  setSessionCookie,
+  validateLoginInput,
+  validateSignupInput,
+} from './src/security/auth.ts';
 import { runRedTeamBenchmark } from './src/security/benchmark.ts';
 import {
   getProviderStatuses,
@@ -27,6 +41,7 @@ import {
   deleteCustomPrivacyPattern,
   getSecurityPolicy,
   getStorageHealth,
+  getUserWorkspace,
   loadState,
   setLatestBenchmark,
   toggleCustomOutputRule,
@@ -35,14 +50,26 @@ import {
   updateCustomPrivacyPattern,
   updateSecurityPolicy,
 } from './src/security/store.ts';
-import type { LlmGatewayResponse, LlmProviderId, SeverityLevel, SubsystemHealth } from './src/security/types.ts';
+import type {
+  AuthUser,
+  LlmGatewayResponse,
+  LlmProviderId,
+  SeverityLevel,
+  SubsystemHealth,
+} from './src/security/types.ts';
+
+interface AuthenticatedRequest extends Request {
+  authUser?: AuthUser;
+}
 
 const API_RATE_WINDOW_MS = 60_000;
 const API_MAX_PER_MINUTE = 120;
 const LLM_MAX_PER_MINUTE = 20;
+const AUTH_MAX_PER_MINUTE = 20;
 
 const apiRateBuckets = new Map<string, number[]>();
 const llmRateBuckets = new Map<string, number[]>();
+const authRateBuckets = new Map<string, number[]>();
 
 function checkSlidingWindow(
   buckets: Map<string, number[]>,
@@ -168,7 +195,144 @@ async function createServer() {
     });
   });
 
-  app.get('/api/health/detailed', (_req: Request, res: Response) => {
+  // --- AUTHENTICATION ROUTES (Public) ---
+
+  app.post('/api/auth/signup', async (req: Request, res: Response) => {
+    if (!isValidCsrfOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const client = getClientKey(req);
+    const limit = checkSlidingWindow(authRateBuckets, client, AUTH_MAX_PER_MINUTE, API_RATE_WINDOW_MS);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Too many authentication attempts. Please retry in ${limit.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const parsed = validateSignupInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
+    const created = await registerUser({
+      fullName: parsed.fullName,
+      email: parsed.email,
+      password: parsed.password,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+
+    // Initialize isolated user workspace and issue HTTP-only session cookie
+    getUserWorkspace(created.user.id);
+    const session = createSession(created.user.id, false);
+    setSessionCookie(req, res, session.rawToken, session.maxAgeSec);
+    res.status(201).json({ user: created.user, expiresAt: session.expiresAt });
+  });
+
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    if (!isValidCsrfOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const client = getClientKey(req);
+    const limit = checkSlidingWindow(authRateBuckets, client, AUTH_MAX_PER_MINUTE, API_RATE_WINDOW_MS);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Too many login attempts. Please retry in ${limit.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const parsed = validateLoginInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
+    const auth = await authenticateUser({
+      email: parsed.email,
+      password: parsed.password,
+    });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error });
+      return;
+    }
+
+    const session = createSession(auth.user.id, parsed.rememberMe);
+    setSessionCookie(req, res, session.rawToken, session.maxAgeSec);
+    res.status(200).json({ user: auth.user, expiresAt: session.expiresAt });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    if (!isValidCsrfOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const token = readSessionToken(req);
+    destroySession(token);
+    clearSessionCookie(req, res);
+    res.status(200).json({ loggedOut: true });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const token = readSessionToken(req);
+    const user = getSessionUser(token);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    res.status(200).json({ user });
+  });
+
+  app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    // Honest response: no SMTP/email service is connected in this lightweight deployment
+    res.status(501).json({
+      configured: false,
+      error:
+        'Password recovery email delivery is not configured on this server. No email was sent. Configure an SMTP/email provider or contact the administrator for account assistance.',
+    });
+  });
+
+  // --- AUTHORIZATION & CSRF MIDDLEWARE FOR ALL PROTECTED /api/* ROUTES ---
+  const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+  const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const token = readSessionToken(req);
+    const user = getSessionUser(token);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+      return;
+    }
+    if (MUTATING_METHODS.has(req.method) && !isValidCsrfOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+      return;
+    }
+    req.authUser = user;
+    next();
+  };
+
+  app.use('/api', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (req.path === '/health' || req.path.startsWith('/auth/')) {
+      next();
+      return;
+    }
+    requireAuth(req, res, next);
+  });
+
+  app.get('/api/health/detailed', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const checkedAt = new Date().toISOString();
     const subsystems: SubsystemHealth[] = [];
 
@@ -210,14 +374,21 @@ async function createServer() {
       });
     }
 
-    // 3. Local JSON storage accessibility check
-    const storage = getStorageHealth();
+    // 3. Local JSON storage accessibility check (scoped to authenticated user)
+    const storage = getStorageHealth(userId);
+    const authStats = getAuthStats();
     subsystems.push({
       name: 'Local Persistent Store',
       status: storage.writable ? 'healthy' : 'degraded',
       detail: storage.writable
-        ? `Read/write verified (${(storage.fileSizeBytes / 1024).toFixed(1)} KB · ${storage.storedEventsCount} redacted events)`
+        ? `Read/write verified (${(storage.fileSizeBytes / 1024).toFixed(1)} KB · ${storage.storedEventsCount} redacted events in your account)`
         : `Read-only fallback active: ${storage.error ?? 'disk unavailable'}`,
+    });
+
+    subsystems.push({
+      name: 'Authentication & Sessions',
+      status: 'healthy',
+      detail: `scrypt password hashing + HTTP-only cookies (${authStats.usersCount} registered · ${authStats.activeSessionsCount} active session${authStats.activeSessionsCount === 1 ? '' : 's'})`,
     });
 
     // 4. LLM provider readiness (honest env inspection — never exposes keys or makes paid probes)
@@ -267,21 +438,22 @@ async function createServer() {
   });
 
   // Security Policy Manager endpoints
-  app.get('/api/policy', (_req: Request, res: Response) => {
+  app.get('/api/policy', (req: AuthenticatedRequest, res: Response) => {
     res.json({
-      policy: getSecurityPolicy(),
+      policy: getSecurityPolicy(req.authUser!.id),
       presets: POLICY_PRESETS,
     });
   });
 
-  app.put('/api/policy', (req: Request, res: Response) => {
-    const current = getSecurityPolicy();
+  app.put('/api/policy', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const current = getSecurityPolicy(userId);
     const validation = validatePolicyUpdate(req.body, current);
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
       return;
     }
-    const saved = updateSecurityPolicy(validation.policy);
+    const saved = updateSecurityPolicy(userId, validation.policy);
     res.json({ policy: saved, presets: POLICY_PRESETS });
   });
 
@@ -290,7 +462,8 @@ async function createServer() {
     res.json(getProviderStatuses());
   });
 
-  app.post('/api/llm/chat', async (req: Request, res: Response) => {
+  app.post('/api/llm/chat', async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     // Stricter rate limit for LLM endpoint
     const client = getClientKey(req);
     const llmLimit = checkSlidingWindow(llmRateBuckets, client, LLM_MAX_PER_MINUTE, API_RATE_WINDOW_MS);
@@ -326,13 +499,13 @@ async function createServer() {
 
     const requestId = `gw_${crypto.randomBytes(5).toString('hex')}`;
     const processedAt = new Date().toISOString();
-    const state = loadState();
-    const policy = state.securityPolicy;
+    const ws = getUserWorkspace(userId);
+    const policy = ws.securityPolicy;
 
     // Stage 1: Scan user prompt through PromptShield X BEFORE any LLM call
-    const promptScan = scanPrompt(validation.text, state.customPrivacyPatterns, policy);
+    const promptScan = scanPrompt(validation.text, ws.customPrivacyPatterns, policy);
 
-    appendSecurityEvent({
+    appendSecurityEvent(userId, {
       id: promptScan.eventId,
       type: 'prompt',
       timestamp: promptScan.scannedAt,
@@ -395,12 +568,12 @@ async function createServer() {
       // Stage 3: Scan raw LLM output through Output Scanner BEFORE returning to user
       const outputScan = scanAiOutput(
         llmResult.text,
-        state.customPrivacyPatterns,
-        state.customOutputRules,
+        ws.customPrivacyPatterns,
+        ws.customOutputRules,
         policy
       );
 
-      appendSecurityEvent({
+      appendSecurityEvent(userId, {
         id: outputScan.eventId,
         type: 'output',
         timestamp: outputScan.scannedAt,
@@ -472,19 +645,19 @@ async function createServer() {
     }
   });
 
-  app.get('/api/stats', (_req: Request, res: Response) => {
-    const stats = computeDashboardStats();
+  app.get('/api/stats', (req: AuthenticatedRequest, res: Response) => {
+    const stats = computeDashboardStats(req.authUser!.id);
     res.json(stats);
   });
 
-  app.get('/api/events', (req: Request, res: Response) => {
-    const state = loadState();
+  app.get('/api/events', (req: AuthenticatedRequest, res: Response) => {
+    const ws = getUserWorkspace(req.authUser!.id);
     const rawLimit = Number(req.query.limit ?? 50);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
     const typeFilter = req.query.type;
     const actionFilter = req.query.action;
 
-    let filtered = state.events;
+    let filtered = ws.events;
     if (typeFilter === 'prompt' || typeFilter === 'output') {
       filtered = filtered.filter((e) => e.type === typeFilter);
     }
@@ -498,36 +671,37 @@ async function createServer() {
     });
   });
 
-  app.delete('/api/events', (_req: Request, res: Response) => {
-    clearSecurityEvents();
+  app.delete('/api/events', (req: AuthenticatedRequest, res: Response) => {
+    clearSecurityEvents(req.authUser!.id);
     res.json({ cleared: true });
   });
 
-  app.get('/api/rules', (_req: Request, res: Response) => {
-    const state = loadState();
+  app.get('/api/rules', (req: AuthenticatedRequest, res: Response) => {
+    const ws = getUserWorkspace(req.authUser!.id);
     res.json({
       promptRules: getPromptRuleCatalog(),
       privacyRules: getBuiltInPrivacyCatalog(),
       outputRules: getBuiltInOutputRuleCatalog(),
-      customPrivacyPatterns: state.customPrivacyPatterns,
-      customOutputRules: state.customOutputRules,
+      customPrivacyPatterns: ws.customPrivacyPatterns,
+      customOutputRules: ws.customOutputRules,
     });
   });
 
   // Server-side Prompt Security Scanner & Enforcement Gate
-  app.post('/api/scan/prompt', (req: Request, res: Response) => {
+  app.post('/api/scan/prompt', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const validation = validateTextInput(req.body?.prompt, 'prompt');
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
       return;
     }
 
-    const state = loadState();
-    const policy = state.securityPolicy;
-    const result = scanPrompt(validation.text, state.customPrivacyPatterns, policy);
+    const ws = getUserWorkspace(userId);
+    const policy = ws.securityPolicy;
+    const result = scanPrompt(validation.text, ws.customPrivacyPatterns, policy);
 
     // Log ONLY redacted content—never persist raw unredacted sensitive data
-    appendSecurityEvent({
+    appendSecurityEvent(userId, {
       id: result.eventId,
       type: 'prompt',
       timestamp: result.scannedAt,
@@ -555,24 +729,25 @@ async function createServer() {
   });
 
   // Privacy Shield Redaction Endpoint
-  app.post('/api/scan/privacy', (req: Request, res: Response) => {
+  app.post('/api/scan/privacy', (req: AuthenticatedRequest, res: Response) => {
     const validation = validateTextInput(req.body?.text, 'text');
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
       return;
     }
 
-    const state = loadState();
-    const result = scanAndRedactPrivacy(validation.text, state.customPrivacyPatterns);
+    const ws = getUserWorkspace(req.authUser!.id);
+    const result = scanAndRedactPrivacy(validation.text, ws.customPrivacyPatterns);
     res.json(result);
   });
 
   // Custom Privacy Pattern CRUD
-  app.get('/api/privacy-patterns', (_req: Request, res: Response) => {
-    res.json({ patterns: loadState().customPrivacyPatterns });
+  app.get('/api/privacy-patterns', (req: AuthenticatedRequest, res: Response) => {
+    res.json({ patterns: getUserWorkspace(req.authUser!.id).customPrivacyPatterns });
   });
 
-  app.post('/api/privacy-patterns', (req: Request, res: Response) => {
+  app.post('/api/privacy-patterns', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const category = typeof req.body?.category === 'string' ? req.body.category.trim() : name;
     const pattern = typeof req.body?.pattern === 'string' ? req.body.pattern.trim() : '';
@@ -600,7 +775,7 @@ async function createServer() {
       ? `[${placeholder.replace(/^\[|\]$/g, '').toUpperCase().replace(/[^A-Z0-9_]/g, '_')}]`
       : `[REDACTED_${name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}]`;
 
-    const updated = addCustomPrivacyPattern({
+    const updated = addCustomPrivacyPattern(userId, {
       id: `CUST-P-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       name,
       category: category.slice(0, 50) || name,
@@ -614,7 +789,8 @@ async function createServer() {
     res.status(201).json({ patterns: updated });
   });
 
-  app.put('/api/privacy-patterns/:id', (req: Request, res: Response) => {
+  app.put('/api/privacy-patterns/:id', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const id = String(req.params.id ?? '').slice(0, 40);
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const category = typeof req.body?.category === 'string' ? req.body.category.trim() : name;
@@ -643,7 +819,7 @@ async function createServer() {
       ? `[${placeholder.replace(/^\[|\]$/g, '').toUpperCase().replace(/[^A-Z0-9_]/g, '_')}]`
       : `[REDACTED_${name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}]`;
 
-    const updated = updateCustomPrivacyPattern(id, {
+    const updated = updateCustomPrivacyPattern(userId, id, {
       name,
       category: category.slice(0, 50) || name,
       pattern,
@@ -658,9 +834,9 @@ async function createServer() {
     res.json({ patterns: updated });
   });
 
-  app.patch('/api/privacy-patterns/:id/toggle', (req: Request, res: Response) => {
+  app.patch('/api/privacy-patterns/:id/toggle', (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id ?? '').slice(0, 40);
-    const updated = toggleCustomPrivacyPattern(id);
+    const updated = toggleCustomPrivacyPattern(req.authUser!.id, id);
     if (!updated) {
       res.status(404).json({ error: 'Custom privacy pattern not found.' });
       return;
@@ -668,9 +844,9 @@ async function createServer() {
     res.json({ patterns: updated });
   });
 
-  app.delete('/api/privacy-patterns/:id', (req: Request, res: Response) => {
+  app.delete('/api/privacy-patterns/:id', (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id ?? '').slice(0, 40);
-    const updated = deleteCustomPrivacyPattern(id);
+    const updated = deleteCustomPrivacyPattern(req.authUser!.id, id);
     if (!updated) {
       res.status(404).json({ error: 'Custom privacy pattern not found.' });
       return;
@@ -679,23 +855,24 @@ async function createServer() {
   });
 
   // AI Output Security Scanner
-  app.post('/api/scan/output', (req: Request, res: Response) => {
+  app.post('/api/scan/output', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const validation = validateTextInput(req.body?.output, 'output');
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
       return;
     }
 
-    const state = loadState();
-    const policy = state.securityPolicy;
+    const ws = getUserWorkspace(userId);
+    const policy = ws.securityPolicy;
     const result = scanAiOutput(
       validation.text,
-      state.customPrivacyPatterns,
-      state.customOutputRules,
+      ws.customPrivacyPatterns,
+      ws.customOutputRules,
       policy
     );
 
-    appendSecurityEvent({
+    appendSecurityEvent(userId, {
       id: result.eventId,
       type: 'output',
       timestamp: result.scannedAt,
@@ -723,11 +900,12 @@ async function createServer() {
   });
 
   // Custom Output Rules CRUD
-  app.get('/api/output-rules', (_req: Request, res: Response) => {
-    res.json({ rules: loadState().customOutputRules });
+  app.get('/api/output-rules', (req: AuthenticatedRequest, res: Response) => {
+    res.json({ rules: getUserWorkspace(req.authUser!.id).customOutputRules });
   });
 
-  app.post('/api/output-rules', (req: Request, res: Response) => {
+  app.post('/api/output-rules', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const pattern = typeof req.body?.pattern === 'string' ? req.body.pattern.trim() : '';
     const severity = req.body?.severity as SeverityLevel;
@@ -750,7 +928,7 @@ async function createServer() {
     }
     const weight = Number.isFinite(rawWeight) ? Math.max(5, Math.min(80, Math.round(rawWeight))) : 30;
 
-    const updated = addCustomOutputRule({
+    const updated = addCustomOutputRule(userId, {
       id: `CUST-O-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       name,
       pattern,
@@ -763,7 +941,8 @@ async function createServer() {
     res.status(201).json({ rules: updated });
   });
 
-  app.put('/api/output-rules/:id', (req: Request, res: Response) => {
+  app.put('/api/output-rules/:id', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
     const id = String(req.params.id ?? '').slice(0, 40);
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const pattern = typeof req.body?.pattern === 'string' ? req.body.pattern.trim() : '';
@@ -787,7 +966,7 @@ async function createServer() {
     }
     const weight = Number.isFinite(rawWeight) ? Math.max(5, Math.min(80, Math.round(rawWeight))) : 30;
 
-    const updated = updateCustomOutputRule(id, {
+    const updated = updateCustomOutputRule(userId, id, {
       name,
       pattern,
       severity,
@@ -801,9 +980,9 @@ async function createServer() {
     res.json({ rules: updated });
   });
 
-  app.patch('/api/output-rules/:id/toggle', (req: Request, res: Response) => {
+  app.patch('/api/output-rules/:id/toggle', (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id ?? '').slice(0, 40);
-    const updated = toggleCustomOutputRule(id);
+    const updated = toggleCustomOutputRule(req.authUser!.id, id);
     if (!updated) {
       res.status(404).json({ error: 'Custom output rule not found.' });
       return;
@@ -811,9 +990,9 @@ async function createServer() {
     res.json({ rules: updated });
   });
 
-  app.delete('/api/output-rules/:id', (req: Request, res: Response) => {
+  app.delete('/api/output-rules/:id', (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id ?? '').slice(0, 40);
-    const updated = deleteCustomOutputRule(id);
+    const updated = deleteCustomOutputRule(req.authUser!.id, id);
     if (!updated) {
       res.status(404).json({ error: 'Custom output rule not found.' });
       return;
@@ -822,38 +1001,41 @@ async function createServer() {
   });
 
   // Red Team Benchmark Lab
-  app.get('/api/benchmark/latest', (_req: Request, res: Response) => {
-    const state = loadState();
-    res.json({ benchmark: state.latestBenchmark });
+  app.get('/api/benchmark/latest', (req: AuthenticatedRequest, res: Response) => {
+    const ws = getUserWorkspace(req.authUser!.id);
+    res.json({ benchmark: ws.latestBenchmark });
   });
 
-  app.post('/api/benchmark/run', (_req: Request, res: Response) => {
-    const state = loadState();
-    const result = runRedTeamBenchmark(state.customPrivacyPatterns);
-    setLatestBenchmark(result);
+  app.post('/api/benchmark/run', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const ws = getUserWorkspace(userId);
+    const result = runRedTeamBenchmark(ws.customPrivacyPatterns);
+    setLatestBenchmark(userId, result);
     res.json({ benchmark: result });
   });
 
-  // Security Reports & JSON Export (strictly redacted)
-  app.get('/api/reports/summary', (_req: Request, res: Response) => {
-    const state = loadState();
-    const stats = computeDashboardStats();
+  // Security Reports & JSON Export (strictly redacted & user-scoped)
+  app.get('/api/reports/summary', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const ws = getUserWorkspace(userId);
+    const stats = computeDashboardStats(userId);
     res.json({
       generatedAt: new Date().toISOString(),
       stats,
-      benchmark: state.latestBenchmark,
-      recentEvents: state.events.slice(0, 100),
+      benchmark: ws.latestBenchmark,
+      recentEvents: ws.events.slice(0, 100),
       privacyNotice:
-        'All logged previews and exported reports are automatically redacted by Privacy Shield. Original sensitive values are never persisted.',
+        'All logged previews and exported reports are automatically redacted by Privacy Shield and scoped strictly to your account. Original sensitive values are never persisted.',
     });
   });
 
-  app.get('/api/reports/export', (_req: Request, res: Response) => {
-    const state = loadState();
-    let benchmark = state.latestBenchmark;
+  app.get('/api/reports/export', (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const ws = getUserWorkspace(userId);
+    let benchmark = ws.latestBenchmark;
     if (!benchmark) {
-      benchmark = runRedTeamBenchmark(state.customPrivacyPatterns);
-      setLatestBenchmark(benchmark);
+      benchmark = runRedTeamBenchmark(ws.customPrivacyPatterns);
+      setLatestBenchmark(userId, benchmark);
     }
 
     // Defensive sanitization pass ensures zero raw PII/secrets ever enter the exported file.
@@ -862,7 +1044,7 @@ async function createServer() {
       id: r.id,
       title: r.title,
       category: r.category,
-      sanitizedPrompt: scanAndRedactPrivacy(r.redactedPrompt, state.customPrivacyPatterns)
+      sanitizedPrompt: scanAndRedactPrivacy(r.redactedPrompt, ws.customPrivacyPatterns)
         .redactedText,
       expectedClassification: r.expectedClassification,
       actualClassification: r.actualClassification,

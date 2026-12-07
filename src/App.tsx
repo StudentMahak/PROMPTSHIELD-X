@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Cpu,
@@ -6,14 +6,17 @@ import {
   FlaskConical,
   LayoutDashboard,
   Lock,
+  LogOut,
   Menu,
   ScanSearch,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
+  User as UserIcon,
   X,
 } from 'lucide-react';
 import { AboutView } from './components/AboutView.tsx';
+import { AuthView, type AuthMode } from './components/AuthView.tsx';
 import { DashboardView, type NavPage } from './components/DashboardView.tsx';
 import { EventDrawer } from './components/EventDrawer.tsx';
 import { LlmGatewayView } from './components/LlmGatewayView.tsx';
@@ -23,8 +26,8 @@ import { PrivacyShieldView } from './components/PrivacyShieldView.tsx';
 import { PromptScannerView } from './components/PromptScannerView.tsx';
 import { RedTeamLabView } from './components/RedTeamLabView.tsx';
 import { ReportsView } from './components/ReportsView.tsx';
-import { api } from './lib/api.ts';
-import type { DashboardStats, SecurityEventRecord } from './security/types.ts';
+import { api, setUnauthorizedHandler } from './lib/api.ts';
+import type { AuthUser, DashboardStats, SecurityEventRecord } from './security/types.ts';
 
 interface NavItem {
   id: NavPage;
@@ -45,31 +48,125 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 const VALID_PAGES = new Set<NavPage>(NAV_ITEMS.map((item) => item.id));
+const VALID_AUTH_MODES = new Set<AuthMode>(['login', 'signup', 'forgot-password']);
+
+function getAuthModeFromPath(pathname: string): AuthMode | null {
+  const slug = pathname.replace(/^\/+|\/+$/g, '').toLowerCase() as AuthMode;
+  return VALID_AUTH_MODES.has(slug) ? slug : null;
+}
 
 function getPageFromPath(pathname: string): NavPage {
   const slug = pathname.replace(/^\/+|\/+$/g, '').toLowerCase() as NavPage;
   return VALID_PAGES.has(slug) ? slug : 'dashboard';
 }
 
+function getPathForPage(target: NavPage): string {
+  return target === 'dashboard' ? '/' : `/${target}`;
+}
+
 export default function App() {
-  const [page, setPage] = useState<NavPage>(() => getPageFromPath(window.location.pathname));
+  const initialAuthMode = getAuthModeFromPath(window.location.pathname);
+  const initialProtectedPage = getPageFromPath(window.location.pathname);
+
+  const [authChecked, setAuthChecked] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authMode, setAuthMode] = useState<AuthMode>(initialAuthMode ?? 'login');
+  const [loggingOut, setLoggingOut] = useState(false);
+  const intendedPageRef = useRef<NavPage>(initialAuthMode ? 'dashboard' : initialProtectedPage);
+
+  const [page, setPage] = useState<NavPage>(initialProtectedPage);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [events, setEvents] = useState<SecurityEventRecord[]>([]);
-  const [loadingTelemetry, setLoadingTelemetry] = useState(true);
+  const [loadingTelemetry, setLoadingTelemetry] = useState(false);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [benchmarkRunning, setBenchmarkRunning] = useState(false);
   const [selectedEvent, setSelectedEvent] = useState<SecurityEventRecord | null>(null);
 
+  const clearSessionState = useCallback((redirectPath = '/login') => {
+    setUser(null);
+    setStats(null);
+    setEvents([]);
+    setSelectedEvent(null);
+    setTelemetryError(null);
+    setMobileMenuOpen(false);
+    setAuthMode('login');
+    if (window.location.pathname !== redirectPath) {
+      window.history.replaceState(null, '', redirectPath);
+    }
+  }, []);
+
+  // Register global 401 handler so expired sessions redirect cleanly to /login
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearSessionState('/login');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearSessionState]);
+
+  // Verify existing HTTP-only session cookie on initial load
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.authMe();
+        if (cancelled) return;
+        setUser(res.user);
+        const currentAuth = getAuthModeFromPath(window.location.pathname);
+        if (currentAuth) {
+          const target = intendedPageRef.current || 'dashboard';
+          setPage(target);
+          window.history.replaceState(null, '', getPathForPage(target));
+        }
+      } catch {
+        if (cancelled) return;
+        setUser(null);
+        const currentAuth = getAuthModeFromPath(window.location.pathname);
+        if (currentAuth) {
+          setAuthMode(currentAuth);
+        } else {
+          intendedPageRef.current = getPageFromPath(window.location.pathname);
+          setAuthMode('login');
+          if (window.location.pathname !== '/login') {
+            window.history.replaceState(null, '', '/login');
+          }
+        }
+      } finally {
+        if (!cancelled) setAuthChecked(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Sync browser back/forward navigation with auth route guards
   useEffect(() => {
     const onPopState = () => {
-      setPage(getPageFromPath(window.location.pathname));
       setMobileMenuOpen(false);
+      const nextAuthMode = getAuthModeFromPath(window.location.pathname);
+      if (!user) {
+        if (nextAuthMode) {
+          setAuthMode(nextAuthMode);
+        } else {
+          intendedPageRef.current = getPageFromPath(window.location.pathname);
+          setAuthMode('login');
+          window.history.replaceState(null, '', '/login');
+        }
+        return;
+      }
+
+      if (nextAuthMode) {
+        setPage('dashboard');
+        window.history.replaceState(null, '', '/');
+      } else {
+        setPage(getPageFromPath(window.location.pathname));
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -81,6 +178,7 @@ export default function App() {
   }, [mobileMenuOpen]);
 
   const refreshTelemetry = useCallback(async () => {
+    if (!user) return;
     setLoadingTelemetry(true);
     setTelemetryError(null);
     try {
@@ -97,11 +195,13 @@ export default function App() {
     } finally {
       setLoadingTelemetry(false);
     }
-  }, []);
+  }, [user]);
 
   useEffect(() => {
-    refreshTelemetry();
-  }, [refreshTelemetry]);
+    if (user) {
+      refreshTelemetry();
+    }
+  }, [user, refreshTelemetry]);
 
   async function handleQuickRunBenchmark() {
     setBenchmarkRunning(true);
@@ -121,11 +221,67 @@ export default function App() {
   function handleNavigate(target: NavPage) {
     setPage(target);
     setMobileMenuOpen(false);
-    const nextPath = target === 'dashboard' ? '/' : `/${target}`;
+    const nextPath = getPathForPage(target);
     if (window.location.pathname !== nextPath) {
       window.history.pushState(null, '', nextPath);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function handleSwitchAuthMode(nextMode: AuthMode) {
+    setAuthMode(nextMode);
+    const nextPath = `/${nextMode}`;
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState(null, '', nextPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function handleAuthenticated(authenticatedUser: AuthUser) {
+    setUser(authenticatedUser);
+    const target = intendedPageRef.current || 'dashboard';
+    intendedPageRef.current = 'dashboard';
+    setPage(target);
+    const nextPath = getPathForPage(target);
+    if (window.location.pathname !== nextPath) {
+      window.history.replaceState(null, '', nextPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await api.authLogout();
+    } catch {
+      // Even if request fails, clear local session UI state and navigate to login
+    } finally {
+      intendedPageRef.current = 'dashboard';
+      clearSessionState('/login');
+      setLoggingOut(false);
+    }
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#101827] text-slate-100 flex flex-col items-center justify-center gap-3 px-4">
+        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-400 to-violet-600 flex items-center justify-center animate-pulse">
+          <Shield className="w-5 h-5 text-white" />
+        </div>
+        <p className="text-xs font-medium text-slate-400">Verifying session…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthView
+        mode={authMode}
+        onSwitchMode={handleSwitchAuthMode}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
   }
 
   const activeNav = NAV_ITEMS.find((n) => n.id === page) ?? NAV_ITEMS[0];
@@ -168,11 +324,25 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 hairline-t text-xs text-slate-500 space-y-1">
-          <p className="text-slate-300 font-medium">Privacy-First Firewall</p>
-          <p className="leading-relaxed">
-            Deterministic local rules + optional server-side LLM gateway.
-          </p>
+        <div className="p-3.5 hairline-t space-y-3">
+          <div className="flex items-center gap-2.5 min-w-0 px-1">
+            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-cyan-500/20 to-violet-600/30 border border-cyan-400/30 flex items-center justify-center shrink-0">
+              <UserIcon className="w-4 h-4 text-cyan-300" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-slate-100 truncate">{user.fullName}</p>
+              <p className="text-[11px] text-slate-400 truncate">{user.email}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            disabled={loggingOut}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-300 hover:text-rose-300 bg-[#0E1627] hover:bg-rose-500/10 border border-slate-700/70 hover:border-rose-500/30 disabled:opacity-60 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>{loggingOut ? 'Signing out…' : 'Logout'}</span>
+          </button>
         </div>
       </aside>
 
@@ -188,7 +358,7 @@ export default function App() {
           >
             <div className="h-14 px-4 flex items-center justify-between hairline-b">
               <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-md bg-gradient-to-br from-blue-500 to-violet-600 flex items-center justify-center">
+                <div className="w-7 h-7 rounded-md bg-gradient-to-br from-cyan-400 to-violet-600 flex items-center justify-center">
                   <Shield className="w-3.5 h-3.5 text-white" />
                 </div>
                 <span className="font-display font-bold text-sm text-slate-50">
@@ -204,7 +374,10 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Mobile navigation">
+            <nav
+              className="flex-1 px-3 py-4 space-y-1 overflow-y-auto"
+              aria-label="Mobile navigation"
+            >
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = page === item.id;
@@ -219,12 +392,35 @@ export default function App() {
                         : 'text-slate-400 hover:text-slate-100 hover:bg-[#10172A] border border-transparent'
                     }`}
                   >
-                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-blue-400' : 'text-slate-500'}`} />
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${active ? 'text-blue-400' : 'text-slate-500'}`}
+                    />
                     <span>{item.label}</span>
                   </button>
                 );
               })}
             </nav>
+
+            <div className="p-3.5 hairline-t space-y-3">
+              <div className="flex items-center gap-2.5 min-w-0 px-1">
+                <div className="w-8 h-8 rounded-full bg-gradient-to-br from-cyan-500/20 to-violet-600/30 border border-cyan-400/30 flex items-center justify-center shrink-0">
+                  <UserIcon className="w-4 h-4 text-cyan-300" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-slate-100 truncate">{user.fullName}</p>
+                  <p className="text-[11px] text-slate-400 truncate">{user.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                disabled={loggingOut}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-300 hover:text-rose-300 bg-[#101827] hover:bg-rose-500/10 border border-slate-700/70 hover:border-rose-500/30 disabled:opacity-60 transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{loggingOut ? 'Signing out…' : 'Logout'}</span>
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -232,7 +428,7 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
         {/* Clean single-row Top Bar */}
-        <header className="sticky top-0 z-20 h-14 lg:h-16 px-4 sm:px-6 lg:px-8 bg-[#101827]/90 backdrop-blur-md hairline-b flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-20 h-14 lg:h-16 px-4 sm:px-6 lg:px-8 bg-[#101827]/90 backdrop-blur-md hairline-b flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -253,15 +449,33 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              handleNavigate(page === 'prompt-scanner' ? 'red-team' : 'prompt-scanner')
-            }
-            className="px-3.5 py-2 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
-          >
-            {page === 'prompt-scanner' ? 'Open Red Team Lab' : 'Scan Prompt'}
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#131C2E] border border-slate-800 text-xs text-slate-300 max-w-[180px]">
+              <UserIcon className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span className="truncate font-medium">{user.fullName}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                handleNavigate(page === 'prompt-scanner' ? 'red-team' : 'prompt-scanner')
+              }
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
+            >
+              {page === 'prompt-scanner' ? 'Open Red Team Lab' : 'Scan Prompt'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={loggingOut}
+              title="Logout"
+              aria-label="Logout"
+              className="p-2 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 border border-slate-800 hover:border-rose-500/30 disabled:opacity-60 transition-colors shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* Active Page Viewport */}

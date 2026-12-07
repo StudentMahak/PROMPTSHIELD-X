@@ -1,4 +1,5 @@
 import type {
+  AuthUser,
   BenchmarkRunResult,
   CustomOutputRule,
   CustomPrivacyPattern,
@@ -17,27 +18,77 @@ import type {
   SystemHealthReport,
 } from '../security/types.ts';
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'PromptShieldX',
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
 
   const data = await response.json().catch(() => null);
   if (!response.ok) {
+    if (response.status === 401 && !url.startsWith('/api/auth/') && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     const message =
       data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
         ? data.error
         : `Request failed with status ${response.status}.`;
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
   return data as T;
 }
 
 export const api = {
+  authMe: () => requestJson<{ user: AuthUser }>('/api/auth/me'),
+
+  authLogin: (payload: { email: string; password: string; rememberMe: boolean }) =>
+    requestJson<{ user: AuthUser; expiresAt: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  authSignup: (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+  }) =>
+    requestJson<{ user: AuthUser; expiresAt: string }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  authLogout: () =>
+    requestJson<{ loggedOut: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
+  authForgotPassword: (email: string) =>
+    requestJson<{ configured: boolean; message?: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+
   getStats: () => requestJson<DashboardStats>('/api/stats'),
 
   getEvents: (params?: { limit?: number; type?: string; action?: string }) => {

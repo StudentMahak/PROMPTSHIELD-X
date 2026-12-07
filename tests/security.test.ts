@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict';
+import {
+  hashPassword,
+  validateLoginInput,
+  validateSignupInput,
+  verifyPassword,
+} from '../src/security/auth.ts';
 import { runRedTeamBenchmark } from '../src/security/benchmark.ts';
 import {
   invokeLlmProvider,
@@ -259,6 +265,78 @@ test('Red Team benchmark metrics match independent TP/TN/FP/FN and category sums
   assert.equal(bench.accuracy, expectedAcc);
   const catTotal = bench.categoryBreakdown.reduce((sum, c) => sum + c.total, 0);
   assert.equal(catTotal, bench.totalCases);
+});
+
+test('Auth module hashes passwords with salted scrypt and validates signup/login inputs', async () => {
+  const samplePass = 'ShieldPass2026!';
+  const { salt, hash } = await hashPassword(samplePass);
+  assert.ok(salt.length >= 16);
+  assert.ok(hash.length >= 64);
+  assert.notEqual(hash, samplePass);
+  assert.equal(await verifyPassword(samplePass, salt, hash), true);
+  assert.equal(await verifyPassword('WrongPass2026!', salt, hash), false);
+
+  // Signup validation edge cases
+  assert.equal(
+    validateSignupInput({
+      fullName: '',
+      email: 'user@example.com',
+      password: samplePass,
+      confirmPassword: samplePass,
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateSignupInput({
+      fullName: 'Alice Tester',
+      email: 'not-an-email',
+      password: samplePass,
+      confirmPassword: samplePass,
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateSignupInput({
+      fullName: 'Alice Tester',
+      email: 'alice@example.com',
+      password: 'onlyletters',
+      confirmPassword: 'onlyletters',
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateSignupInput({
+      fullName: 'Alice Tester',
+      email: 'alice@example.com',
+      password: samplePass,
+      confirmPassword: 'DifferentPass1!',
+    }).ok,
+    false
+  );
+  const validSignup = validateSignupInput({
+    fullName: '  Alice Tester ',
+    email: 'ALICE@Example.com',
+    password: samplePass,
+    confirmPassword: samplePass,
+  });
+  assert.equal(validSignup.ok, true);
+  if (validSignup.ok) {
+    assert.equal(validSignup.fullName, 'Alice Tester');
+    assert.equal(validSignup.email, 'alice@example.com');
+  }
+
+  // Login validation
+  assert.equal(validateLoginInput({ email: '', password: '' }).ok, false);
+  const validLogin = validateLoginInput({
+    email: 'ALICE@Example.com',
+    password: samplePass,
+    rememberMe: true,
+  });
+  assert.equal(validLogin.ok, true);
+  if (validLogin.ok) {
+    assert.equal(validLogin.email, 'alice@example.com');
+    assert.equal(validLogin.rememberMe, true);
+  }
 });
 
 async function run() {
