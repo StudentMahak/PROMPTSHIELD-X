@@ -1,0 +1,6 @@
+{
+  "name": "PromptShield X",
+  "description": "Intelligent. Explainable. Privacy-First AI Security Firewall for LLM Applications with a measurable Red Team Benchmark Lab.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
